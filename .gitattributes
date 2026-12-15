@@ -1,0 +1,6 @@
+* text=auto
+*.cs text eol=crlf
+*.cmd text eol=crlf
+*.csproj text eol=crlf
+*.ico binary
+*.yml text eol=lf

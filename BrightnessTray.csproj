@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">x64</Platform>
+    <ProjectGuid>{29CF9DD8-ECB4-4AE1-80C8-9972263C1838}</ProjectGuid>
+    <AssemblyName>BrightnessTray</AssemblyName>
+    <RootNamespace>BrightnessTray</RootNamespace>
+    <OutputType>WinExe</OutputType>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <Optimize Condition=" '$(Configuration)' == 'Release' ">true</Optimize>
+    <DebugType Condition=" '$(Configuration)' == 'Release' ">none</DebugType>
+    <DebugType Condition=" '$(Configuration)' == 'Debug' ">full</DebugType>
+    <LangVersion>5</LangVersion>
+    <CodePage>65001</CodePage>
+    <Deterministic>true</Deterministic>
+    <ApplicationIcon>assets\App.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Accessibility" />
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Management" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Xml" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="src\Brightness.cs" />
+    <Compile Include="src\BrightnessSlider.cs" />
+    <Compile Include="src\DdcDevice.cs" />
+    <Compile Include="src\Devices.cs" />
+    <Compile Include="src\DisplayWorker.cs" />
+    <Compile Include="src\Flyout.cs" />
+    <Compile Include="src\NativeDisplays.cs" />
+    <Compile Include="src\Palette.cs" />
+    <Compile Include="src\Program.cs" />
+    <Compile Include="src\WmiDevice.cs" />
+    <None Include="app.manifest" />
+    <None Include="assets\App.ico" />
+    <EmbeddedResource Include="assets\White.ico">
+      <LogicalName>Sun.White.ico</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="assets\Black.ico">
+      <LogicalName>Sun.Black.ico</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

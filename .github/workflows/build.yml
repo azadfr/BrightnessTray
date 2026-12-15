@@ -1,0 +1,40 @@
+name: Build Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v3
+      - name: Build application and tests
+        shell: cmd
+        run: msbuild tests\BrightnessTray.Tests.csproj /nologo /t:Rebuild /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+      - name: Test controls, icons and simulated displays
+        shell: cmd
+        run: tests\bin\Release\BrightnessTray.Tests.exe
+      - name: Verify single-file output
+        shell: pwsh
+        run: |
+          $target = Get-Item -LiteralPath 'bin\Release\BrightnessTray.exe' -ErrorAction Stop
+          if ($target.Length -lt 1024) { throw 'Unexpected executable size' }
+          $extra = Get-ChildItem $target.DirectoryName -Filter '*.dll'
+          if ($extra) { throw 'Unexpected application dependency' }
+          Get-FileHash $target.FullName -Algorithm SHA256 | Format-List
+      - name: Upload portable EXE
+        uses: actions/upload-artifact@v7
+        with:
+          name: BrightnessTray-win-x64
+          path: bin/Release/BrightnessTray.exe
+          if-no-files-found: error
