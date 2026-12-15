@@ -12,12 +12,14 @@ namespace BrightnessTray
         private Palette colors;
         private int dpi = 96;
         private string title = "屏幕亮度";
+        private string heading = "屏幕亮度";
         private string message = "正在检测显示器…";
         private bool available;
         private bool busy = true;
 
         public event Action Rescan;
         public event Action<int, bool> Adjust;
+        public event Action<int, bool> WheelInput;
         public bool Dragging { get { return slider.Dragging; } }
 
         public Flyout(Palette palette)
@@ -32,8 +34,11 @@ namespace BrightnessTray
             MaximizeBox = MinimizeBox = false;
             SetStyle(ControlStyles.ResizeRedraw, true);
             slider.Visible = false;
+            MouseWheel += ReceiveWheel;
+            slider.MouseWheel += ReceiveWheel;
             slider.Adjust += delegate(int level, bool final)
             {
+                ClearNotice();
                 if (Adjust != null) Adjust(level, final);
             };
             retry.FlatStyle = FlatStyle.Flat;
@@ -79,6 +84,37 @@ namespace BrightnessTray
 
         public void ThemeChanged(Palette palette) { Apply(palette, dpi); }
 
+        private void ReceiveWheel(object sender, MouseEventArgs e)
+        {
+            if (!Visible || !available || slider.Dragging || WheelInput == null) return;
+            // A focused control can receive WM_MOUSEWHEEL even when the pointer
+            // is over a different app. Only respond inside this flyout.
+            Point screenPoint = ((Control)sender).PointToScreen(e.Location);
+            if (!ClientRectangle.Contains(PointToClient(screenPoint))) return;
+            HandledMouseEventArgs handled = e as HandledMouseEventArgs;
+            if (handled != null)
+            {
+                if (handled.Handled) return;
+                handled.Handled = true; // do not apply the same detent again on the parent
+            }
+            WheelInput(e.Delta, (ModifierKeys & Keys.Control) != 0);
+        }
+
+        private void ClearNotice()
+        {
+            if (title == heading) return;
+            title = heading;
+            AccessibleName = title;
+            Invalidate();
+        }
+
+        public void PreviewWheel(int change)
+        {
+            if (!available || slider.Dragging) return;
+            ClearNotice();
+            slider.SetValue(slider.Percent + change);
+        }
+
         public void Present(ViewState state)
         {
             busy = state == null;
@@ -88,6 +124,7 @@ namespace BrightnessTray
             title = "屏幕亮度";
             if (target != null && state.Displays.Length > 1)
                 title += "   ·   " + target.Name;
+            heading = title;
             if (available)
             {
                 if (!slider.Dragging) slider.SetValue(target.Percent.Value);

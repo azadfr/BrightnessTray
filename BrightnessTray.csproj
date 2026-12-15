@@ -39,6 +39,10 @@
     <Compile Include="src\NativeDisplays.cs" />
     <Compile Include="src\Palette.cs" />
     <Compile Include="src\Program.cs" />
+    <Compile Include="src\StartupRegistration.cs" />
+    <Compile Include="src\TrayIcon.cs" />
+    <Compile Include="src\TrayWheel.cs" />
+    <Compile Include="src\Wheel.cs" />
     <Compile Include="src\WmiDevice.cs" />
     <None Include="app.manifest" />
     <None Include="assets\App.ico" />

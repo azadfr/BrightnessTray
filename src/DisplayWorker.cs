@@ -5,15 +5,23 @@ using System.Threading;
 
 namespace BrightnessTray
 {
-    internal enum ActionKind { Scan, Read, Preview, Commit, Clear }
+    internal enum ActionKind { Scan, Read, Preview, Commit, Clear, Wheel }
     internal sealed class Request
     {
         public readonly ActionKind Kind;
         public readonly string Id;
         public readonly int Percent;
+        public readonly WheelBatch Wheel;
         public Request(ActionKind kind, string id, int percent)
         {
             Kind = kind; Id = id; Percent = percent;
+        }
+
+        public Request(string id, int? initialTarget)
+        {
+            Kind = ActionKind.Wheel;
+            Id = id;
+            Wheel = new WheelBatch(initialTarget);
         }
     }
 
@@ -25,6 +33,23 @@ namespace BrightnessTray
         private Request pending;
         private long nextPreview;
         public long Version { get; private set; }
+
+        public void Scroll(string id, int ticks, bool fine)
+        {
+            if (ticks == 0) return;
+            if (pending != null && (pending.Kind == ActionKind.Scan || pending.Kind == ActionKind.Clear))
+                return;
+            if (pending == null || pending.Kind != ActionKind.Wheel || pending.Id != id)
+            {
+                int? initial = null;
+                if (pending != null && pending.Id == id &&
+                    (pending.Kind == ActionKind.Commit || pending.Kind == ActionKind.Preview))
+                    initial = pending.Percent;
+                pending = new Request(id, initial);
+            }
+            pending.Wheel.Add(ticks, fine);
+            Version++;
+        }
 
         public void Offer(Request request)
         {
@@ -44,14 +69,14 @@ namespace BrightnessTray
         {
             wait = Timeout.Infinite;
             if (pending == null) return null;
-            if (pending.Kind == ActionKind.Preview && now < nextPreview)
+            if ((pending.Kind == ActionKind.Preview || pending.Kind == ActionKind.Wheel) && now < nextPreview)
             {
                 wait = (int)(nextPreview - now);
                 return null;
             }
             Request request = pending;
             pending = null;
-            if (request.Kind == ActionKind.Preview || request.Kind == ActionKind.Commit)
+            if (request.Kind == ActionKind.Preview || request.Kind == ActionKind.Commit || request.Kind == ActionKind.Wheel)
                 nextPreview = now + Interval;
             return request;
         }
@@ -84,6 +109,16 @@ namespace BrightnessTray
             {
                 if (stopped) return;
                 inbox.Offer(new Request(kind, id, percent));
+                Monitor.Pulse(gate);
+            }
+        }
+
+        public void Scroll(string id, int ticks, bool fine)
+        {
+            lock (gate)
+            {
+                if (stopped) return;
+                inbox.Scroll(id, ticks, fine);
                 Monitor.Pulse(gate);
             }
         }
@@ -140,6 +175,7 @@ namespace BrightnessTray
             if (request.Kind == ActionKind.Clear) { Clear(); return null; }
             if (current == null) return null;
             if (request.Kind == ActionKind.Read) return current.Read();
+            if (request.Kind == ActionKind.Wheel) return current.Scroll(request.Id, request.Wheel);
             return current.Set(request.Id, request.Percent, request.Kind == ActionKind.Commit);
         }
 

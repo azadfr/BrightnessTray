@@ -14,6 +14,7 @@ namespace BrightnessTray
         private Icon sun;
         public event Action<int, bool> Adjust;
         public bool Dragging { get { return dragging; } }
+        public int Percent { get { return value; } }
         private int S(int n) { return Desktop.Scale(n, dpi); }
         private int Start { get { return S(54); } }
         private int End { get { return Width - S(70); } }
@@ -26,7 +27,7 @@ namespace BrightnessTray
                      ControlStyles.Selectable, true);
             AccessibleName = "屏幕亮度";
             AccessibleRole = AccessibleRole.Slider;
-            AccessibleDescription = "方向键调节亮度，Page Up 或 Page Down 调节十个百分点";
+            AccessibleDescription = "滚轮每格调节五个百分点，按住 Ctrl 每格调节一个百分点，也可用方向键调节";
             TabStop = true;
         }
 

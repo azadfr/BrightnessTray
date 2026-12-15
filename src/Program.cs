@@ -1,5 +1,4 @@
 ﻿using System;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
@@ -12,8 +11,8 @@ using UiTimer = System.Windows.Forms.Timer;
 [assembly: AssemblyTitle("BrightnessTray")]
 [assembly: AssemblyDescription("Windows 托盘亮度调节器")]
 [assembly: AssemblyProduct("BrightnessTray")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 [assembly: ComVisible(false)]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("BrightnessTray.Tests")]
 
@@ -37,8 +36,13 @@ namespace BrightnessTray
 
     internal sealed class TrayApp : ApplicationContext
     {
-        private readonly NotifyIcon tray = new NotifyIcon();
+        private readonly TrayIcon tray = new TrayIcon();
+        private readonly TrayWheel trayWheel;
+        private readonly WheelAccumulator trayMotion = new WheelAccumulator();
+        private readonly WheelAccumulator panelMotion = new WheelAccumulator();
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
+        private readonly StartupRegistration startup =
+            new StartupRegistration(StartupRegistration.RunKey, Application.ExecutablePath);
         private readonly Control dispatcher = new Control();
         private readonly UiTimer reconnect = new UiTimer { Interval = 550 };
         private readonly UiTimer restyle = new UiTimer { Interval = 300 };
@@ -62,14 +66,14 @@ namespace BrightnessTray
             popup.Deactivate += PopupDeactivated;
             popup.Rescan += delegate { Scan(preferred); };
             popup.Adjust += Adjust;
+            popup.WheelInput += delegate(int delta, bool fine) { Roll(panelMotion, delta, fine); };
+            popup.VisibleChanged += delegate { panelMotion.Reset(); };
             worker = new DisplayWorker(Discovery.Scan, Post, Present);
-            tray.Text = "屏幕亮度";
+            trayWheel = new TrayWheel(tray, QueueTrayWheel);
+            tray.LeftDown += TrayDown;
+            tray.LeftUp += TrayUp;
+            tray.ContextRequested += ShowMenu;
             SetIcon(palette);
-            menu.Opening += BuildMenu;
-            tray.ContextMenuStrip = menu;
-            tray.MouseDown += TrayDown;
-            tray.MouseUp += TrayUp;
-            tray.Visible = true; // NotifyIcon also handles the shell's TaskbarCreated broadcast.
             reconnect.Tick += delegate { Scan(preferred); };
             restyle.Tick += delegate
             {
@@ -112,17 +116,15 @@ namespace BrightnessTray
             popup.Dismiss();
         }
 
-        private void TrayDown(object sender, MouseEventArgs e)
+        private void TrayDown()
         {
-            if (e.Button != MouseButtons.Left) return;
             Point here = Cursor.Position;
             suppressOpen = popup.Visible || (clock.ElapsedMilliseconds - dismissalTime < 220 &&
                 Math.Abs(here.X - dismissedAt.X) <= 5 && Math.Abs(here.Y - dismissedAt.Y) <= 5);
         }
 
-        private void TrayUp(object sender, MouseEventArgs e)
+        private void TrayUp()
         {
-            if (e.Button != MouseButtons.Left) return;
             bool dismiss = suppressOpen || popup.Visible;
             suppressOpen = false;
             dismissalTime = -1000;
@@ -138,7 +140,37 @@ namespace BrightnessTray
         private void Adjust(int percent, bool final)
         {
             if (state == null || state.Current == null || !state.Current.Percent.HasValue) return;
+            trayMotion.Reset();
+            panelMotion.Reset();
             worker.Send(final ? ActionKind.Commit : ActionKind.Preview, state.Current.Id, percent);
+        }
+
+        private bool CanRoll()
+        {
+            return !closing && state != null && state.Current != null && state.Current.Percent.HasValue &&
+                   !popup.Dragging && !menu.Visible;
+        }
+
+        private bool QueueTrayWheel(int delta, bool fine)
+        {
+            if (!CanRoll()) return false;
+            string id = state.Current.Id;
+            Post(delegate
+            {
+                if (CanRoll() && state.Current.Id == id) Roll(trayMotion, delta, fine);
+            });
+            return true;
+        }
+
+        private void Roll(WheelAccumulator motion, int delta, bool fine)
+        {
+            if (!CanRoll()) return;
+            if (motion == trayMotion) panelMotion.Reset();
+            else trayMotion.Reset();
+            int ticks = motion.Take(delta, fine, clock.ElapsedMilliseconds);
+            if (ticks == 0) return;
+            if (popup.Visible) popup.PreviewWheel(ticks * WheelBatch.Step(fine));
+            worker.Scroll(state.Current.Id, ticks, fine);
         }
 
         private void Scan(string id)
@@ -152,6 +184,11 @@ namespace BrightnessTray
         private void Present(ViewState next)
         {
             if (closing) return;
+            if (next == null || next.Current == null || !next.Current.Percent.HasValue)
+            {
+                trayMotion.Reset();
+                panelMotion.Reset();
+            }
             state = next;
             if (state != null && state.Current != null && state.Current.Percent.HasValue)
                 preferred = state.Current.Id;
@@ -167,8 +204,10 @@ namespace BrightnessTray
             tray.Text = tooltip.Length > 63 ? tooltip.Substring(0, 62) + "…" : tooltip;
         }
 
-        private void BuildMenu(object sender, CancelEventArgs e)
+        private void ShowMenu(Point anchor)
         {
+            if (closing || menu.Visible) return;
+            trayWheel.Stop();
             popup.Dismiss();
             while (menu.Items.Count != 0)
             {
@@ -196,8 +235,38 @@ namespace BrightnessTray
             }
             menu.Items.Add("重新检测显示器", null, delegate { Scan(preferred); });
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(StartupItem());
             menu.Items.Add("退出", null, delegate { ExitThread(); });
-            e.Cancel = false;
+            Desktop.SetForegroundWindow(tray.Handle);
+            menu.Show(anchor);
+        }
+
+        private ToolStripMenuItem StartupItem()
+        {
+            ToolStripMenuItem item = new ToolStripMenuItem("开机启动");
+            try
+            {
+                StartupState status = startup.Read();
+                item.Checked = status == StartupState.On;
+                if (status == StartupState.DifferentPath) item.Text = "开机启动（改用当前路径）";
+                item.ToolTipText = "当前用户登录 Windows 时启动 BrightnessTray";
+                item.Click += delegate
+                {
+                    try { startup.Set(status != StartupState.On); }
+                    catch (Exception error)
+                    {
+                        MessageBox.Show("无法更改开机启动设置。\r\n" + error.Message,
+                            "BrightnessTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                };
+            }
+            catch (Exception error)
+            {
+                item.Text = "开机启动（无法读取）";
+                item.Enabled = false;
+                item.ToolTipText = error.Message;
+            }
+            return item;
         }
 
         private void PreferencesChanged(object sender, UserPreferenceChangedEventArgs e)
@@ -214,6 +283,7 @@ namespace BrightnessTray
             // its last value to a monitor which may just have been unplugged.
             Present(null);
             popup.Dismiss();
+            trayWheel.Stop();
             worker.Send(ActionKind.Clear);
             reconnect.Stop();
             reconnect.Start();
@@ -229,6 +299,7 @@ namespace BrightnessTray
                 reconnect.Stop();
                 Present(null);
                 popup.Dismiss();
+                trayWheel.Stop();
                 worker.Send(ActionKind.Clear);
             });
         }
@@ -245,7 +316,7 @@ namespace BrightnessTray
                 SystemEvents.PowerModeChanged -= PowerChanged;
                 SystemEvents.SessionEnding -= SessionEnding;
                 reconnect.Dispose(); restyle.Dispose();
-                tray.Visible = false;
+                trayWheel.Dispose();
                 tray.Dispose(); menu.Dispose();
                 if (trayIcon != null) trayIcon.Dispose();
                 worker.Dispose();

@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace BrightnessTray.Tests
 {
@@ -27,6 +28,11 @@ namespace BrightnessTray.Tests
                 Run("latest target and throttle", Throttle);
                 Run("identity guard and final readback", Readback);
                 Run("driver failures", Failures);
+                Run("brightness applied despite driver error or stale read", AppliedDespiteError);
+                Run("wheel precision, signed deltas and high-resolution input", WheelInput);
+                Run("wheel steps, limits and coarse panel levels", WheelSteps);
+                Run("queued scrolling, target changes and hardware keys", WheelTargets);
+                Run("opt-in startup registration in an isolated test key", Startup);
                 Run("stale callback and shutdown", Worker);
                 Run("native structure layouts", NativeLayout);
                 Run("embedded icons and flyout", Controls);
@@ -117,13 +123,20 @@ namespace BrightnessTray.Tests
         private sealed class Fake : Device
         {
             public int Value = 33, Writes, Reads;
-            public bool FailRead, FailWrite, Ignore, Released;
+            public bool FailRead, FailWrite, FailAfterWrite, Ignore, Released;
+            public readonly Queue<int?> Readbacks = new Queue<int?>();
 
             public Fake(string id, bool primary) : base(id, id, primary, "Unavailable") { }
             public override int Read()
             {
                 Reads++;
                 if (FailRead) throw new IOException("synthetic read error");
+                if (Readbacks.Count != 0)
+                {
+                    int? next = Readbacks.Dequeue();
+                    if (!next.HasValue) throw new IOException("temporarily unavailable");
+                    return next.Value;
+                }
                 return Value;
             }
             public override void Write(int percent)
@@ -131,6 +144,7 @@ namespace BrightnessTray.Tests
                 Writes++;
                 if (FailWrite) throw new IOException("synthetic write error");
                 if (!Ignore) Value = percent;
+                if (FailAfterWrite) throw new IOException("driver lost the acknowledgement");
             }
             public override void Dispose() { Released = true; }
         }
@@ -210,6 +224,123 @@ namespace BrightnessTray.Tests
             }
         }
 
+        private static void AppliedDespiteError()
+        {
+            Fake panel = new Fake("panel", true) { FailAfterWrite = true };
+            using (DeviceSet devices = new DeviceSet(new List<Device> { panel }, null))
+            {
+                ViewState applied = devices.Set("panel", 83, true);
+                Check(applied.Notice == null && applied.Current.Percent == 83, "false failure at 83%");
+                panel.Readbacks.Enqueue(83);
+                panel.Readbacks.Enqueue(null);
+                int reads = panel.Reads;
+                ViewState delayed = devices.Set("panel", 72, true);
+                Check(delayed.Notice == null && delayed.Current.Percent == 72 && panel.Reads == reads + 3,
+                    "delayed success not verified");
+                Check(devices.Set("panel", 60, false) == null, "error interrupted a drag");
+                Check(devices.Set("panel", 58, true).Notice == null, "drag did not recover");
+                panel.FailRead = true;
+                ViewState unreadable = devices.Set("panel", 32, true);
+                Check(unreadable.Notice != null && !unreadable.Current.Percent.HasValue,
+                    "no verification must not be treated as success");
+            }
+            Check(DeviceSet.Notice(82, 83, 82) != null, "a failed one-point move must stay visible");
+            Check(DeviceSet.Notice(40, 83, 82) == null, "minor rounding should not report an error");
+        }
+
+        private static void WheelInput()
+        {
+            WheelAccumulator wheel = new WheelAccumulator();
+            Check(TrayWheel.DecodeDelta(120 << 16) == 120, "positive delta");
+            Check(TrayWheel.DecodeDelta((-240 << 16) | 1) == -240, "negative delta");
+            Check(wheel.Take(40, false, 0) == 0 && wheel.Take(80, false, 5) == 1, "fractional scroll");
+            Check(wheel.Take(-240, false, 8) == -2, "two detents");
+            Check(wheel.Take(60, false, 10) == 0 && wheel.Take(60, true, 20) == 0, "modifier changed");
+            Check(wheel.Take(60, true, 1100) == 0, "idle reset");
+            wheel.Reset();
+            Check(wheel.Take(60, true, 1105) == 0, "screen change reset");
+        }
+
+        private static void WheelSteps()
+        {
+            WheelBatch normal = new WheelBatch(null);
+            normal.Add(1, false);
+            Check(normal.Apply(83, Brightness.Clamp) == 88, "up five");
+            Check(normal.Apply(98, Brightness.Clamp) == 100, "clamp high");
+            normal.Add(-1, false);
+            Check(normal.Apply(98, Brightness.Clamp) == 95, "reverse at upper limit");
+            WheelBatch precise = new WheelBatch(null);
+            precise.Add(-1, true);
+            Check(precise.Apply(83, Brightness.Clamp) == 82, "down one");
+            Check(precise.Apply(0, Brightness.Clamp) == 0, "clamp low");
+            byte[] levels = { 100, 75, 50, 25, 0 };
+            Func<int, int> project = p => Brightness.Nearest(p, levels);
+            Check(precise.Apply(50, project) == 25, "move down one hardware level");
+            WheelBatch coarse = new WheelBatch(null);
+            coarse.Add(2, false);
+            Check(coarse.Apply(25, project) == 75 && coarse.Apply(100, project) == 100,
+                "move up two hardware levels");
+        }
+
+        private static void WheelTargets()
+        {
+            Mailbox box = new Mailbox();
+            int wait;
+            box.Offer(new Request(ActionKind.Commit, "a", 56));
+            box.Scroll("a", 1, false);
+            box.Scroll("a", -2, true);
+            box.Offer(new Request(ActionKind.Read, null, 0));
+            Request batch = box.Take(0, out wait);
+            Check(batch.Kind == ActionKind.Wheel && batch.Wheel.Apply(5, Brightness.Clamp) == 59,
+                "scroll lost a pending drag or precision input");
+            box.Scroll("a", 1, false);
+            box.Offer(new Request(ActionKind.Scan, "b", 0));
+            box.Scroll("a", 1, false);
+            Check(box.Take(1, out wait).Kind == ActionKind.Scan, "wheel overtook rescan");
+            Fake screen = new Fake("a", true);
+            using (DeviceSet devices = new DeviceSet(new List<Device> { screen }, null))
+            {
+                screen.Value = 63; // hardware keys since last popup
+                WheelBatch wheel = new WheelBatch(null);
+                wheel.Add(1, false);
+                devices.Scroll("b", wheel);
+                Check(screen.Writes == 0, "scroll affected the wrong monitor");
+                Check(devices.Scroll("a", wheel).Current.Percent == 68, "used old tooltip value");
+                screen.Value = 100;
+                devices.Scroll("a", wheel);
+                Check(screen.Writes == 1, "redundant write at maximum");
+                screen.FailRead = true;
+                Check(!devices.Scroll("a", wheel).Current.Percent.HasValue && screen.Writes == 1,
+                    "scroll without a valid baseline");
+            }
+        }
+
+        private static void Startup()
+        {
+            // Do not touch the real Run key, even in the local double-click build.
+            string path = @"Software\BrightnessTray.Tests." + Guid.NewGuid().ToString("N");
+            const string exe = @"C:\Tools and Apps\亮度\BrightnessTray.exe";
+            StartupRegistration setting = new StartupRegistration(path, exe);
+            try
+            {
+                Check(setting.Read() == StartupState.Off, "startup must be opt-in");
+                using (RegistryKey test = Registry.CurrentUser.CreateSubKey(path))
+                    test.SetValue("OtherApp", "leave intact");
+                setting.Set(true);
+                Check(setting.Read() == StartupState.On, "startup enable");
+                using (RegistryKey test = Registry.CurrentUser.OpenSubKey(path))
+                    Check((string)test.GetValue("BrightnessTray") == "\"" + exe + "\"", "quoted path");
+                StartupRegistration moved = new StartupRegistration(path, @"D:\BrightnessTray.exe");
+                Check(moved.Read() == StartupState.DifferentPath, "moved EXE");
+                moved.Set(true);
+                moved.Set(false);
+                Check(setting.Read() == StartupState.Off, "startup disable");
+                using (RegistryKey test = Registry.CurrentUser.OpenSubKey(path))
+                    Check((string)test.GetValue("OtherApp") == "leave intact", "other entries changed");
+            }
+            finally { Registry.CurrentUser.DeleteSubKey(path, false); }
+        }
+
         private static void Worker()
         {
             Fake old = new Fake("old", true), next = new Fake("new", true);
@@ -236,6 +367,10 @@ namespace BrightnessTray.Tests
                 Check(ui.TryTake(out current, 5000), "missing final value");
                 current();
                 Check(latest.Current.Percent == 45 && next.Value == 45 && old.Writes == 0, "wrong final value");
+                worker.Scroll("new", 2, false);
+                Check(ui.TryTake(out current, 5000), "missing wheel callback");
+                current();
+                Check(latest.Current.Percent == 55 && old.Writes == 0, "wheel target");
             }
             Check(next.Released, "remaining handle leaked");
         }
@@ -246,6 +381,8 @@ namespace BrightnessTray.Tests
             Check(Marshal.SizeOf(typeof(NativeDisplays.MonitorInfo)) == 104, "MONITORINFOEXW");
             Check(Marshal.SizeOf(typeof(NativeDisplays.DisplayDevice)) == 840, "DISPLAY_DEVICEW");
             Check(Marshal.SizeOf(typeof(NativeDisplays.PhysicalMonitor)) == 264, "PHYSICAL_MONITOR");
+            Check(Marshal.SizeOf(typeof(TrayIcon.IconData)) == 976, "NOTIFYICONDATAW");
+            Check(Marshal.SizeOf(typeof(TrayIcon.IconIdentifier)) == 40, "NOTIFYICONIDENTIFIER");
         }
 
         private static void Controls()
@@ -263,6 +400,10 @@ namespace BrightnessTray.Tests
                 {
                     DisplayInfo item = new DisplayInfo("test", "test", true, 65, "");
                     window.Present(new ViewState(new[] { item }, item, null));
+                    window.PreviewWheel(5);
+                    Check(((BrightnessSlider)window.Controls[0]).Percent == 70, "wheel preview");
+                    window.Present(new ViewState(new[] { item }, item, null));
+                    Check(((BrightnessSlider)window.Controls[0]).Percent == 65, "restore verified value");
                     Check(window.ClientSize == new Size(360, 96) && !window.ShowInTaskbar, "flyout layout");
                     window.Apply(colors, 144);
                     Check(window.ClientSize == new Size(540, 144), "scaled flyout layout");

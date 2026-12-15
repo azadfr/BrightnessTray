@@ -92,9 +92,14 @@ namespace BrightnessTray
                 args["Brightness"] = (byte)Expected(percent);
                 using (ManagementBaseObject result = methods.InvokeMethod("WmiSetBrightness", args, null))
                 {
-                    if (result == null || result["ReturnValue"] == null ||
-                        Convert.ToUInt32(result["ReturnValue"]) != 0)
-                        throw new InvalidOperationException("设置内屏亮度失败。");
+                    // Some firmware providers supply no out parameters, or a Boolean
+                    // rather than a Win32 status. Indexing a missing property throws.
+                    // Preserve diagnostic information, but verify CurrentBrightness
+                    // on the selected monitor before reporting an outcome to the UI.
+                    if (result == null) return;
+                    foreach (PropertyData property in result.Properties)
+                        if (String.Equals(property.Name, "ReturnValue", StringComparison.OrdinalIgnoreCase))
+                            Trace.WriteLine("WmiSetBrightness status: " + property.Value);
                 }
             }
         }

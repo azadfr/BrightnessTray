@@ -67,14 +67,29 @@ namespace BrightnessTray
             return Snapshot(null);
         }
 
-        // A preview never updates the displayed thumb. On release, verify the actual
-        // value even when the same target has already been sent during the drag.
+        public ViewState Scroll(string id, WheelBatch wheel)
+        {
+            if (selected < 0 || id != devices[selected].Id) return Snapshot(null);
+            // The tray may have been idle while the user changed brightness with
+            // laptop keys. Never add relative movement to an old tooltip value.
+            Device target = devices[selected];
+            DisplayInfo actual = target.Describe();
+            info[selected] = actual;
+            lastPreview = null;
+            if (!actual.Percent.HasValue) return Snapshot("暂时无法读取亮度");
+            int next = wheel.Apply(actual.Percent.Value, target.Expected);
+            if (next == actual.Percent.Value) return Snapshot(null);
+            return Set(id, next, true);
+        }
+
+        // Neither a transport error nor a successful call proves the hardware state.
+        // Always verify a commit, including a commit of the last drag preview.
         public ViewState Set(string id, int percent, bool final)
         {
             if (selected < 0 || id != devices[selected].Id || !info[selected].Percent.HasValue)
                 return Snapshot(null);
             Device target = devices[selected];
-            bool failed = false;
+            int before = info[selected].Percent.Value;
             int expected = Brightness.Clamp(percent);
             try
             {
@@ -88,25 +103,41 @@ namespace BrightnessTray
             catch (Exception error)
             {
                 Trace.WriteLine(error);
-                failed = true;
+                lastPreview = null;
             }
-            if (!final && !failed) return null;
+            // A transient preview error must not interrupt a drag or replace its title.
+            if (!final) return null;
 
             lastPreview = null;
-            // Give the driver time to reflect the write. Retry one stale read only.
-            if (!failed) Thread.Sleep(45);
-            DisplayInfo result = target.Describe();
-            if (!failed && result.Percent != expected)
-            {
-                Thread.Sleep(110);
-                result = target.Describe();
-            }
+            DisplayInfo result = Verify(target, expected);
             info[selected] = result;
-            string notice = null;
-            if (!result.Percent.HasValue) notice = "暂时无法读取亮度";
-            else if (failed) notice = "调节失败，已显示实际亮度";
-            else if (result.Percent != expected) notice = "已显示屏幕实际亮度";
-            return Snapshot(notice);
+            return Snapshot(Notice(before, expected, result.Percent));
+        }
+
+        private static readonly int[] ReadDelays = { 45, 110, 200 };
+
+        private static DisplayInfo Verify(Device target, int expected)
+        {
+            DisplayInfo latest = null;
+            foreach (int delay in ReadDelays)
+            {
+                Thread.Sleep(delay); // worker thread only
+                DisplayInfo sample = target.Describe();
+                if (sample.Percent == expected) return sample;
+                if (latest == null || sample.Percent.HasValue) latest = sample;
+            }
+            return latest;
+        }
+
+        internal static string Notice(int before, int expected, int? actual)
+        {
+            if (!actual.HasValue) return "暂时无法读取亮度";
+            if (actual.Value == expected) return null;
+            if (actual.Value == before) return "亮度未改变，请重试";
+            // A device may round to a neighboring percentage. A real change by
+            // one step is different from a rejected one-point fine adjustment.
+            if (Math.Abs(actual.Value - expected) <= 1) return null;
+            return "已显示屏幕实际亮度";
         }
 
         public void Dispose()
